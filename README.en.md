@@ -89,7 +89,7 @@ Opening the app without a file starts an empty text document. The web version re
 ### More
 
 - **Outline** (`⇧⌘O`): list of headings; click one to jump there
-- **Find & replace** (`⌘F`, `⌥⌘F`): match case, replace, replace all
+- **Find & replace** (`⌘F`, `⌥⌘F`): match case, regular expression, whole word, replace, replace all
 - **Export to PDF** (File menu, `⇧⌘E`) and **Print** (File menu, `⌘P`)
 - **Import & Export across formats** (Desktop & Web): convert between Text, Markdown, and HTML, and exchange with Word (`.docx`), Hangul (`.hwpx` / `.hwp`), and PDF (`.pdf`) while leaving original files untouched.
   - **File → Import…** (`⇧⌘I` / `Ctrl+Shift+I`): import `.txt`, `.md`, `.html`, `.hwp`, `.hwpx`, `.docx`, or `.pdf` into the current Text, Markdown, or HTML document. Loads directly into an empty document, or prompts Replace vs Append when non-empty.

@@ -1,7 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, protocol, shell } from 'electron'
 import type { MenuItemConstructorOptions, WebContents } from 'electron'
 import { existsSync, readFileSync } from 'node:fs'
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -49,6 +49,12 @@ interface WindowDoc {
   closing: boolean
   /** encoding the file was read in; the first save converts it to UTF-8 */
   encoding: TextEncoding
+  /** disk mtime when last read or saved; a later one means another program changed the file */
+  mtimeMs?: number
+  /** a disk change the user chose to leave alone; not asked about again on focus */
+  keptMtimeMs?: number
+  /** a disk-change dialog is open */
+  askingDisk?: boolean
 }
 
 const docs = new Map<number, WindowDoc>()
@@ -173,7 +179,10 @@ function createWindow(path: string | null, kind: DocKind = docKindForPath(path))
   refreshTitle(win)
 
   win.once('ready-to-show', () => win.show())
-  win.on('focus', updateExportMenu)
+  win.on('focus', () => {
+    updateExportMenu()
+    void checkDiskOnFocus(win)
+  })
   win.on('blur', () => setImmediate(updateExportMenu))
   win.on('closed', () => setImmediate(updateExportMenu))
   // the window title names the document, not the renderer page's <title>
@@ -257,12 +266,66 @@ async function pickSavePath(win: BrowserWindow, doc: WindowDoc, kind: DocKind): 
   return canceled || !filePath ? null : filePath
 }
 
+/**
+ * What to do about a file another program changed since we read or saved it;
+ * null when it is unchanged. Unedited documents simply reload.
+ */
+async function diskConflict(
+  win: BrowserWindow,
+  doc: WindowDoc,
+  fromFocus: boolean,
+): Promise<'reload' | 'overwrite' | 'cancel' | null> {
+  if (!doc.path || doc.mtimeMs === undefined || doc.askingDisk) return null
+  const current = await stat(doc.path).then((s) => s.mtimeMs, () => undefined)
+  if (current === undefined || current === doc.mtimeMs) return null
+  if (fromFocus && current === doc.keptMtimeMs) return null
+  if (!doc.dirty) return 'reload'
+  doc.askingDisk = true
+  const { response } = await dialog
+    .showMessageBox(win, {
+      type: 'warning',
+      buttons: [mt('다시 불러오기'), mt('덮어쓰기'), mt('취소')],
+      defaultId: 0,
+      cancelId: 2,
+      message: mt('이 파일이 다른 곳에서 수정되었습니다.'),
+      detail: mt('다시 불러오면 이 창에서 고친 내용이, 덮어쓰면 다른 곳에서 바꾼 내용이 사라집니다.'),
+    })
+    .finally(() => (doc.askingDisk = false))
+  if (response === 2) doc.keptMtimeMs = current
+  return response === 0 ? 'reload' : response === 1 ? 'overwrite' : 'cancel'
+}
+
+/** discard the window's text and read the file again */
+function reloadFromDisk(win: BrowserWindow, doc: WindowDoc): void {
+  doc.dirty = false
+  doc.keptMtimeMs = undefined
+  refreshTitle(win)
+  win.reload()
+}
+
+async function checkDiskOnFocus(win: BrowserWindow): Promise<void> {
+  const doc = docs.get(win.id)
+  if (!doc || win.isDestroyed()) return
+  const choice = await diskConflict(win, doc, true)
+  if (choice === 'reload') reloadFromDisk(win, doc)
+  if (choice === 'overwrite') {
+    // the user already chose; the save must not ask again
+    doc.mtimeMs = await stat(doc.path!).then((s) => s.mtimeMs, () => doc.mtimeMs)
+    win.webContents.send(IPC.menuCommand, 'save')
+  }
+}
+
 async function writeDoc(
   win: BrowserWindow,
   doc: WindowDoc,
   path: string,
   content: string,
 ): Promise<SaveResult> {
+  if (path === doc.path) {
+    const choice = await diskConflict(win, doc, false)
+    if (choice === 'reload') reloadFromDisk(win, doc)
+    if (choice === 'reload' || choice === 'cancel') return { ok: false }
+  }
   if (doc.encoding !== 'UTF-8') {
     const { response } = await dialog.showMessageBox(win, {
       type: 'question',
@@ -283,6 +346,8 @@ async function writeDoc(
   doc.path = path
   doc.dirty = false
   doc.encoding = 'UTF-8'
+  doc.mtimeMs = await stat(path).then((s) => s.mtimeMs, () => undefined)
+  doc.keptMtimeMs = undefined
   // Save As into another known format: the renderer reloads onto that surface
   if (/\.(md|markdown|html?|txt|json|svg)$/i.test(path)) doc.kind = docKindForPath(path)
   refreshTitle(win)
@@ -662,6 +727,7 @@ function registerIpc(): void {
     try {
       const { text, encoding } = decodeText(await readFile(doc.path))
       doc.encoding = encoding
+      doc.mtimeMs = (await stat(doc.path)).mtimeMs
       return { path: doc.path, kind: doc.kind, content: text, encoding, autoCopy, autoComplete, language }
     } catch (error) {
       dialog.showErrorBox(mt('파일을 열 수 없습니다'), `${doc.path}\n\n${String(error)}`)

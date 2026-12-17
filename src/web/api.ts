@@ -30,6 +30,7 @@ import {
   pickSaveHandle,
   saveNewFile,
   writeHandle,
+  canWrite,
   type FileHandle,
   type OpenedFile,
 } from './files'
@@ -48,6 +49,8 @@ interface Session {
   content: string
   encoding: TextEncoding
   handleId: string | null
+  /** the file's lastModified when read or saved; a later one means another program changed it */
+  lastModified?: number
   importFile?: { name: string; bytes: Uint8Array }
 }
 
@@ -57,6 +60,7 @@ interface PendingOpen {
   content: string
   encoding: TextEncoding
   handle: FileHandle | null
+  lastModified?: number
   importBytes?: Uint8Array
 }
 
@@ -65,6 +69,9 @@ const SESSION_KEY = () => `session:${tabId()}`
 let session: Session = blankSession('text')
 let handle: FileHandle | null = null
 let dirty = false
+/** a disk change the user chose to keep editing over; not asked about again on focus */
+let keptLastModified: number | undefined
+let checkingDisk = false
 
 // ---- preferences (localStorage; other tabs follow through the storage event) ----
 
@@ -171,7 +178,7 @@ async function readOpened({ file, handle: fileHandle }: OpenedFile): Promise<Pen
     return { name: file.name, content: '', encoding: 'UTF-8', handle: null, importBytes: bytes }
   }
   const { text, encoding } = decodeText(bytes)
-  return { name: file.name, content: text, encoding, handle: fileHandle }
+  return { name: file.name, content: text, encoding, handle: fileHandle, lastModified: fileHandle ? file.lastModified : undefined }
 }
 
 /** Load the document a tab starts with: a file handed over, a new kind, or the one before a reload. */
@@ -196,7 +203,14 @@ async function initialSession(): Promise<Session> {
         }
       }
       const handleId = await storeHandle(pending.handle)
-      return { name: pending.name, kind: docKindForPath(pending.name), content: pending.content, encoding: pending.encoding, handleId }
+      return {
+        name: pending.name,
+        kind: docKindForPath(pending.name),
+        content: pending.content,
+        encoding: pending.encoding,
+        handleId,
+        lastModified: pending.lastModified,
+      }
     }
   }
   if (newKind === 'text' || newKind === 'markdown' || newKind === 'html' || newKind === 'json' || newKind === 'svg') return blankSession(newKind)
@@ -234,7 +248,14 @@ async function openFiles(files: OpenedFile[]): Promise<void> {
       return
     }
     const handleId = await storeHandle(here.handle)
-    await storeSession({ name: here.name, kind: docKindForPath(here.name), content: here.content, encoding: here.encoding, handleId })
+    await storeSession({
+      name: here.name,
+      kind: docKindForPath(here.name),
+      content: here.content,
+      encoding: here.encoding,
+      handleId,
+      lastModified: here.lastModified,
+    })
     location.reload()
   }
 }
@@ -283,16 +304,18 @@ function confirmUtf8(): boolean {
 }
 
 /** record a finished save; Save As into another known format switches the tab's kind */
-async function saved(name: string, content: string, handleId: string | null): Promise<SaveResult> {
+async function saved(name: string, content: string, handleId: string | null, lastModified?: number): Promise<SaveResult> {
   const kind = /\.(md|markdown|html?|txt|json|svg)$/i.test(name) ? docKindForPath(name) : session.kind
-  await storeSession({ name, kind, content, encoding: 'UTF-8', handleId })
+  await storeSession({ name, kind, content, encoding: 'UTF-8', handleId, lastModified })
+  keptLastModified = undefined
   refreshTitle()
   return { ok: true, path: name, encoding: 'UTF-8' }
 }
 
 async function saveTo(target: FileHandle, content: string, handleId: string | null): Promise<SaveResult> {
   if (!(await writeHandle(target, content))) return { ok: false }
-  return saved(target.name, content, handleId)
+  const lastModified = await target.getFile().then((file) => file.lastModified, () => undefined)
+  return saved(target.name, content, handleId, lastModified)
 }
 
 async function saveAs(content: string, kind: DocKind): Promise<SaveResult> {
@@ -313,11 +336,56 @@ async function saveAs(content: string, kind: DocKind): Promise<SaveResult> {
 
 async function save(content: string, kind: DocKind): Promise<SaveResult> {
   if (!handle) return saveAs(content, kind)
-  if (!confirmUtf8()) return { ok: false }
   try {
+    if (!(await canWrite(handle))) return { ok: false }
+    if ((await diskChange()) !== null) {
+      if (!dirty) {
+        await reloadFromDisk()
+        return { ok: false }
+      }
+      if (!confirm(`${mt('이 파일이 다른 곳에서 수정되었습니다.')}\n\n${mt('그래도 저장할까요? 다른 곳에서 바꾼 내용은 사라집니다.')}`)) {
+        return { ok: false }
+      }
+    }
+    if (!confirmUtf8()) return { ok: false }
     return await saveTo(handle, content, session.handleId)
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** the file's new lastModified when another program changed it since we read or saved it */
+async function diskChange(): Promise<number | null> {
+  if (!handle || session.lastModified === undefined) return null
+  // without read permission (after a reload) the browser refuses; the save asks for it first
+  const current = await handle.getFile().then((file) => file.lastModified, () => undefined)
+  return current !== undefined && current !== session.lastModified ? current : null
+}
+
+/** discard the tab's text and read the file again */
+async function reloadFromDisk(): Promise<void> {
+  const file = await handle!.getFile()
+  const { text, encoding } = decodeText(new Uint8Array(await file.arrayBuffer()))
+  await storeSession({ ...session, content: text, encoding, lastModified: file.lastModified })
+  dirty = false
+  location.reload()
+}
+
+async function checkDiskOnFocus(): Promise<void> {
+  if (checkingDisk) return
+  checkingDisk = true
+  try {
+    const current = await diskChange()
+    if (current === null || current === keptLastModified) return
+    if (dirty && !confirm(`${mt('이 파일이 다른 곳에서 수정되었습니다.')}\n\n${mt('다른 곳에서 바뀐 내용을 다시 불러올까요? 이 창에서 고친 내용은 사라집니다.')}`)) {
+      keptLastModified = current
+      return
+    }
+    await reloadFromDisk()
+  } catch {
+    // the file vanished or became unreadable: keep the tab as it is
+  } finally {
+    checkingDisk = false
   }
 }
 
@@ -597,6 +665,7 @@ function createWebApi(): EditorApi {
 export function installWebApi(): void {
   window.editorApi = createWebApi()
   installShortcuts()
+  window.addEventListener('focus', () => void checkDiskOnFocus())
   window.addEventListener('beforeunload', (event) => {
     if (!dirty) return
     event.preventDefault()

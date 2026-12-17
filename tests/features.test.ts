@@ -50,6 +50,31 @@ describe('find and replace', () => {
     editor.commands.undo()
     expect(editor.getText()).toBe('Cat cat CAT\n\ndog')
   })
+
+  it('finds by regular expression and expands groups in the replacement', () => {
+    editor = new Editor({ extensions: buildHtmlExtensions(), content: '<p>2026-12-17 and 2025-01-02</p><p>x</p>' })
+    const ranges = findRanges(editor.state.doc, '(\\d{4})-(\\d{2})-(?<day>\\d{2})', false, true)
+    expect(ranges).toHaveLength(2)
+    replaceRanges(editor, ranges, '$<day>.$2.$1 ($&) $$')
+    expect(editor.getText()).toBe('17.12.2026 (2026-12-17) $ and 02.01.2025 (2025-01-02) $\n\nx')
+    // empty matches and invalid patterns find nothing instead of hanging or throwing
+    expect(findRanges(editor.state.doc, '^', false, true)).toHaveLength(0)
+    expect(findRanges(editor.state.doc, '(', false, true)).toHaveLength(0)
+    expect(findRanges(editor.state.doc, 'X', true, true)).toHaveLength(0)
+    expect(findRanges(editor.state.doc, 'X', false, true)).toHaveLength(1)
+  })
+
+  it('finds whole words only, in plain and regex mode, for any script', () => {
+    editor = new Editor({ extensions: buildHtmlExtensions(), content: '<p>cat cats bobcat cat_x cat. 단어 단어를 (단어)</p>' })
+    const texts = (ranges: { from: number; to: number }[]) => ranges.map((r) => editor!.state.doc.textBetween(r.from, r.to))
+    expect(findRanges(editor.state.doc, 'cat', false)).toHaveLength(5)
+    expect(texts(findRanges(editor.state.doc, 'cat', false, false, true))).toEqual(['cat', 'cat'])
+    expect(findRanges(editor.state.doc, '단어', false, false, true)).toHaveLength(2)
+    expect(texts(findRanges(editor.state.doc, 'c\\w+', false, true, true))).toEqual(['cat', 'cats', 'cat_x', 'cat'])
+    // a rejected hit does not hide an overlapping whole word right after it
+    editor.commands.setContent('<p>aaa aa</p>')
+    expect(findRanges(editor.state.doc, 'aa', false, false, true)).toHaveLength(1)
+  })
 })
 
 describe('frontmatter editing', () => {

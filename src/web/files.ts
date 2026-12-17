@@ -90,10 +90,16 @@ export async function pickSaveHandle(suggestedName: string, types: PickerType[])
   }
 }
 
-export async function writeHandle(handle: FileHandle, data: Blob | string): Promise<boolean> {
+/** ask for write access when the browser has not granted it yet */
+export async function canWrite(handle: FileHandle): Promise<boolean> {
   if (handle.queryPermission && (await handle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
-    if ((await handle.requestPermission?.({ mode: 'readwrite' })) !== 'granted') return false
+    return (await handle.requestPermission?.({ mode: 'readwrite' })) === 'granted'
   }
+  return true
+}
+
+export async function writeHandle(handle: FileHandle, data: Blob | string): Promise<boolean> {
+  if (!(await canWrite(handle))) return false
   const writable = await handle.createWritable()
   await writable.write(data)
   await writable.close()
